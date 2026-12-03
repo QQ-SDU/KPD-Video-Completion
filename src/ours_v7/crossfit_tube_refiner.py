@@ -56,6 +56,7 @@ def build_crossfit_folds(
     ridge=1e-5,
     n_folds=5,
     seed=1234,
+    kpd_solver_seed=None,
 ):
     """
     Partition observed training tubes into folds.  The `observed` tensor must
@@ -98,7 +99,7 @@ def build_crossfit_folds(
             lam_space=lam_space,
             lam_time=lam_time,
             ridge=ridge,
-            seed=seed + f,
+            seed=(seed + f if kpd_solver_seed is None else int(kpd_solver_seed)),
             init="warm",
             project_observed=False,
             verbose=False,
