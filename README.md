@@ -20,6 +20,7 @@ The method reconstructs videos from tube-wise missing observations using a regul
 | `docs/REPRODUCE_RGB.md` | Step-by-step RGB reproducibility protocol |
 | `docs/SEED_POLICY.md` | Exact seed policy, including mask semantics |
 | `PAPER_CODE_MAPPING.md` | Manuscript-to-code lookup |
+| `docs/MATCHED_DIRECT_CROSSFIT_ABLATION.md` | Matched Table II protocol, source and single-seed results |
 | `docs/CODE_SCOPE.md` | Notes on retained experiments and consolidated implementations |
 
 This repository **does not distribute** any third-party baseline implementation, dataset, pretrained weights, or supplementary MP4 files. Existing integration adapters are not implementations of the external algorithms. For external comparisons, use the original authors' releases and licenses; see `docs/THIRD_PARTY_BASELINES.md`.
@@ -54,6 +55,10 @@ python scripts/reproduce_rgb_ours.py \
 ```
 
 On Windows PowerShell, place the example command on one line or use PowerShell backticks instead of Unix backslashes. Use `--dry-run` to print the planned commands without executing expensive training. The script prepares common-mask RGB cases and fits **our method only**. It does **not** reproduce third-party baselines or the full comparison table. More details: [RGB reproduction guide](docs/REPRODUCE_RGB.md).
+
+## Matched Direct vs. CrossFit ablation (Table II)
+
+For the controlled comparison in which both arms share **identical target folds, pseudo-missing tubes and patch schedules**, run `experiments/02_residual_supervision_ablation/RUN_TABLE_II.bat` on Windows. The 2026-12-03 revision stores matched Direct/CrossFit outputs in `PAIRED_DELTAS.csv` and retains the original unpaired experiment via `RUN_TABLE_II_LEGACY.bat`. See the [protocol, limitations, and metrics](docs/MATCHED_DIRECT_CROSSFIT_ABLATION.md) and [single-seed CSV](experiments/02_residual_supervision_ablation/PAIRED_DELTAS_seed20261014.csv). The reported matched result uses three development sequences at SR=0.20 and seed 20261014; it is not a multi-seed robustness claim.
 
 ## Basic validation
 

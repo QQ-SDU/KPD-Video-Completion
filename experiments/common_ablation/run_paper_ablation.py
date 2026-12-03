@@ -28,6 +28,7 @@ candidates by mean strict-validation MAE"; it is not a global optimum claim.
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import json
 import time
@@ -48,6 +49,9 @@ from masked_kpd import run_masked_clsa
 from detail_refiner_v41 import DetailResidualCNN
 from detail_refiner_tube import set_seed, exact_tube_mask, split_observed_tubes, split_tubes
 from crossfit_tube_refiner import build_crossfit_folds
+from fair_paired_supervision import (
+    validate_folds, make_paired_schedule, save_schedule, train_matched_branch,
+)
 from ablation_refiner import (
     train_crossfit_ablation,
     train_direct_tube_ablation,
@@ -206,9 +210,9 @@ class VideoContext:
         self.kpd_cache[key] = out
         return out
 
-    def get_folds(self, cfg: Config, seed: int):
+    def get_folds(self, cfg: Config, seed: int, *, matched_solver_seed=False):
         kpd_key = (cfg.rank, cfg.sweeps, cfg.lam_space, cfg.lam_time, cfg.ridge)
-        key = kpd_key + (cfg.folds,)
+        key = kpd_key + (cfg.folds, bool(matched_solver_seed))
         if key in self.fold_cache:
             return self.fold_cache[key]
         print(f"  [{self.name}] building {cfg.folds} cross-fit states")
@@ -222,6 +226,7 @@ class VideoContext:
             ridge=cfg.ridge,
             n_folds=cfg.folds,
             seed=seed+123,
+            kpd_solver_seed=seed if matched_solver_seed else None,
         )
         self.fold_cache[key] = states
         return states
@@ -332,6 +337,10 @@ def _candidate_specs(study, raw_candidates=None):
         vals = None
     if study == "methods":
         return vals or ["KPD", "SIMPLE", "DIRECT", "CROSSFIT"]
+    if study == "paired":
+        if vals:
+            raise ValueError("paired always runs both DIRECT_MATCHED and CROSSFIT_MATCHED; do not use --candidates")
+        return ["DIRECT_MATCHED", "CROSSFIT_MATCHED"]
     if study == "rank":
         return [int(x) for x in (vals or [4,8,12,16,20])]
     if study == "folds":
@@ -398,7 +407,7 @@ def _aggregate(rows, study):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--study", required=True, choices=["methods","rank","folds","inputs","lam_space","lam_time","steps"])
+    p.add_argument("--study", required=True, choices=["methods","paired","rank","folds","inputs","lam_space","lam_time","steps"])
     p.add_argument("--root", default=".")
     p.add_argument("--manifest", default="delta_tableiv_working_manifest.csv")
     p.add_argument("--videos", default="Akiyo,Foreman,Mobile")
@@ -490,8 +499,120 @@ def main():
 
     rows = []
 
+    # Reviewer-2-controlled comparison: one shared schedule / same fold targets.
+    if args.study == "paired":
+        paired_deltas = []
+        if device.type == "cuda":
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.deterministic = True
+        meta.update({
+            "paired_protocol": {
+                "shared": ["train/strict-validation split", "folds and pseudo-missing target tubes",
+                           "visible context tube mask", "ordered patch coordinates",
+                           "CNN initial weights", "CNN architecture and optimization",
+                           "loss function", "final inference backbone"],
+                "only_intended_difference": "full-training KPD vs fold-specific KPD excluding target fold",
+                "kpd_solver_seed_same_across_all_fits": True,
+                "strict_validation_used_for_selection": True,
+                "true_missing_ground_truth_is_diagnostics_only": True,
+                "note": "KPD fitting samples and resulting inputs/target residual values differ by design. "
+                        "Do NOT compare training losses across arms as if the targets matched in value."
+            }
+        })
+        (out/"STUDY_PROTOCOL.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        for name in wanted:
+            ctx = contexts[name]
+            cfg = base
+            kpd = ctx.get_kpd(cfg, args.seed)
+            states = ctx.get_folds(cfg, args.seed, matched_solver_seed=True)
+            validate_folds(states, ctx.train_mask)
+            schedule = make_paired_schedule(
+                states, steps=cfg.steps, batch_size=cfg.batch_size,
+                patch_t=cfg.patch_t, patch_h=cfg.patch_h, patch_w=cfg.patch_w,
+                seed=args.seed+2000,
+            )
+            digest = save_schedule(schedule, out/f"{name}_PAIRED_PATCH_SCHEDULE.npy")
+            print(f"  [{name}] shared paired schedule SHA256={digest}")
+            set_seed(args.seed+1000)
+            init_model = DetailResidualCNN(hidden=cfg.hidden, max_residual=cfg.max_residual)
+            initial_state = copy.deepcopy(init_model.state_dict())
+            models = {
+                "DIRECT_MATCHED": DetailResidualCNN(hidden=cfg.hidden, max_residual=cfg.max_residual).to(device),
+                "CROSSFIT_MATCHED": DetailResidualCNN(hidden=cfg.hidden, max_residual=cfg.max_residual).to(device),
+            }
+            for mdl in models.values():
+                mdl.load_state_dict(initial_state)
+            assert all(torch.equal(a, b) for a,b in zip(
+                models["DIRECT_MATCHED"].state_dict().values(),
+                models["CROSSFIT_MATCHED"].state_dict().values())), "Model initial weights differ"
+
+            case_results = {}
+            for cand in candidates:
+                branch = "DIRECT" if cand == "DIRECT_MATCHED" else "CROSSFIT"
+                print("\n" + "#"*70 + f"\n{name} | {cand} | matched patch schedule\n" + "#"*70)
+                mdl = models[cand]
+                t0 = time.perf_counter()
+                history = train_matched_branch(
+                    mdl, states, kpd["train_backbone"], ctx.obs_train, ctx.train_mask,
+                    schedule, device, branch=branch, input_mode=cfg.input_mode,
+                    patch_t=cfg.patch_t, patch_h=cfg.patch_h, patch_w=cfg.patch_w,
+                    lr=cfg.lr, detail_weight=cfg.detail_weight, amp=True,
+                    print_every=max(1, cfg.steps//6),
+                )
+                train_sec = time.perf_counter()-t0
+                _write_csv(out/f"{name}_{cand}_TRAIN_HISTORY.csv", history)
+                val_mae, met = _evaluate_model(ctx, mdl, cfg, kpd, device)
+                row = {
+                    "study":"paired", "candidate":cand, "video":name,
+                    "strict_val_mae":val_mae, **met,
+                    "cnn_train_seconds":train_sec,
+                    "paired_schedule_sha256":digest,
+                    "n_scheduled_targets":sum(x["n_targets"] for x in history),
+                    "kpd_train_monotone":kpd["train_monotone"],
+                    "kpd_full_monotone":kpd["full_monotone"],
+                    "test_metrics_used_for_selection":False,
+                    **asdict(cfg),
+                }
+                rows.append(row)
+                case_results[cand] = row
+                _write_csv(out/"RESULTS_PARTIAL.csv", rows)
+                print(f"PAIR RESULT {name} {cand}: val MAE={val_mae:.6f}; "
+                      f"PSNR={met['test_psnr_full']:.3f}; SSIM={met['test_ssim_full']:.4f}")
+            dr, cf = case_results["DIRECT_MATCHED"], case_results["CROSSFIT_MATCHED"]
+            assert dr["n_scheduled_targets"] == cf["n_scheduled_targets"], "Paired targets differ"
+            paired_deltas.append({
+                "video":name, "seed":args.seed, "sampling_rate":args.sampling_rate,
+                "paired_schedule_sha256":digest,
+                "shared_supervised_voxels":dr["n_scheduled_targets"],
+                "direct_test_psnr_full":dr["test_psnr_full"],
+                "crossfit_test_psnr_full":cf["test_psnr_full"],
+                "delta_psnr_full_CrossFit_minus_Direct":cf["test_psnr_full"]-dr["test_psnr_full"],
+                "direct_test_psnr_missing":dr["test_psnr_missing"],
+                "crossfit_test_psnr_missing":cf["test_psnr_missing"],
+                "delta_psnr_missing_CrossFit_minus_Direct":cf["test_psnr_missing"]-dr["test_psnr_missing"],
+                "direct_test_ssim_full":dr["test_ssim_full"],
+                "crossfit_test_ssim_full":cf["test_ssim_full"],
+                "delta_ssim_full_CrossFit_minus_Direct":cf["test_ssim_full"]-dr["test_ssim_full"],
+                "direct_strict_val_mae":dr["strict_val_mae"],
+                "crossfit_strict_val_mae":cf["strict_val_mae"],
+                "delta_strict_val_mae_Direct_minus_CrossFit":dr["strict_val_mae"]-cf["strict_val_mae"],
+                "direct_train_sec":dr["cnn_train_seconds"],
+                "crossfit_train_sec":cf["cnn_train_seconds"],
+            })
+            _write_csv(out/"PAIRED_DELTAS.csv", paired_deltas)
+            del models, init_model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        (out/"PAIRED_SUMMARY.json").write_text(json.dumps({
+            "seed":args.seed, "n_videos":len(paired_deltas),
+            "mean_delta_psnr_full_CrossFit_minus_Direct":float(np.mean([r["delta_psnr_full_CrossFit_minus_Direct"] for r in paired_deltas])),
+            "mean_delta_psnr_missing_CrossFit_minus_Direct":float(np.mean([r["delta_psnr_missing_CrossFit_minus_Direct"] for r in paired_deltas])),
+            "mean_delta_ssim_full_CrossFit_minus_Direct":float(np.mean([r["delta_ssim_full_CrossFit_minus_Direct"] for r in paired_deltas])),
+            "disclaimer":"Single-mask three-development-video diagnostic; not sufficient to establish generalization."
+        }, indent=2), encoding="utf-8")
+
     # Training-step sensitivity is one shared trajectory per video.
-    if args.study == "steps":
+    elif args.study == "steps":
         max_steps = max(int(x) for x in candidates)
         for name in wanted:
             ctx = contexts[name]
