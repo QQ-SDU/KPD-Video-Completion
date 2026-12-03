@@ -42,7 +42,7 @@ The following values are taken from the supplied `PAIRED_DELTAS.csv` for the con
 
 Mean strict-validation MAE: Direct **0.051974**, CrossFit **0.048059**. Mean PSNR difference (CrossFit − Direct) is **+0.358 dB**.
 
-**Limitations:** This is a paired, single-seed experiment on three development videos only. The mean PSNR benefit is disproportionately driven by Akiyo. It does not establish robustness across seeds, sampling rates, unseen videos or RGB sequences. The original KPD and Simple baseline rows were measured under a different experiment protocol and must not be represented as a four-way matched comparison.
+**Limitations:** This is a paired, single-seed experiment on three development videos only. The mean PSNR benefit is disproportionately driven by Akiyo. It does not establish robustness across seeds, sampling rates, unseen videos or RGB sequences. KPD and Simple use the same nominal videos, sampling rate, rank, and evaluation definitions as Direct/CrossFit; they do not use CNN pseudo-target folds. However, the historical `RUN_TABLE_II_LEGACY.bat` did not pass an explicit `--seed`, whereas the matched experiment fixes `--seed 20261014`. The old KPD/Simple values cannot be certified to use exactly the same observation-mask realization unless their original seed is independently verified. To establish an exact common-mask comparison, re-evaluate only the two non-CNN baselines using `RUN_TABLE_II_BASELINES_SAME_SEED.bat` and reconcile the first two table rows if needed.
 
 ## Source layout
 
