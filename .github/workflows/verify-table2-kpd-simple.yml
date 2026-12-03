@@ -1,0 +1,66 @@
+name: Recompute Table II KPD and Simple (seed 20261014)
+on:
+  push:
+    branches: [table2-seed-verification-20261203]
+    paths: ['.github/workflows/verify-table2-kpd-simple.yml']
+  workflow_dispatch:
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Akiyo
+            filename: akiyo_qcif.y4m
+          - name: Foreman
+            filename: foreman_qcif.y4m
+          - name: Mobile
+            filename: mobile_cif.y4m
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install lightweight scientific and CPU Torch dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Fetch exact Xiph standard video (not preprocessed)
+        env:
+          VIDEO_FILE: ${{ matrix.filename }}
+        run: |
+          mkdir -p benchmark_suite/data/formal23
+          curl --fail --location --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 240 \
+            "https://media.xiph.org/video/derf/y4m/$VIDEO_FILE" \
+            --output "benchmark_suite/data/formal23/$VIDEO_FILE"
+          ls -lh "benchmark_suite/data/formal23/$VIDEO_FILE"
+          sha256sum "benchmark_suite/data/formal23/$VIDEO_FILE"
+      - name: Recompute unchanged KPD and Simple baselines with matched mask seed
+        env:
+          VIDEO_NAME: ${{ matrix.name }}
+        run: |
+          python experiments/common_ablation/run_paper_ablation.py \
+            --study methods --candidates KPD,SIMPLE \
+            --root benchmark_suite --manifest data/formal23/development_manifest.csv \
+            --videos "$VIDEO_NAME" \
+            --sampling-rate 0.20 --train-fraction 0.80 --seed 20261014 \
+            --rank 4 --sweeps 12 --lam-space 0.005 --lam-time 0.05 --ridge 1e-5 \
+            --folds 5 --steps 1200 --patch-t 16 --patch-h 48 --patch-w 48 \
+            --batch-size 2 --hidden 12 --lr 0.001 --detail-weight 2.0 --max-residual 0.25 \
+            --input-mode FULL --device cpu \
+            --output "results/table2_kpd_simple_seed20261014/$VIDEO_NAME"
+          cat "benchmark_suite/results/table2_kpd_simple_seed20261014/$VIDEO_NAME/RESULTS.csv"
+      - name: Upload protocol and metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kpd-simple-${{ matrix.name }}-seed20261014
+          path: benchmark_suite/results/table2_kpd_simple_seed20261014/${{ matrix.name }}/
+          if-no-files-found: warn
